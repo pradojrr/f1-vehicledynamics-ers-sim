@@ -1,113 +1,75 @@
+"""
+Offline run: simulates one lap and saves the figures in ./docs.
+
+    python f1_longitudinal_sim.py                 # synthetic lap (no internet)
+    python f1_longitudinal_sim.py Monza           # real 2023 qualifying lap via FastF1
+"""
 import os
+import sys
 import numpy as np
 import matplotlib.pyplot as plt
-
-# Parâmetros do veículo
-m = 798.0  
-CdA = 1.5  
-rho = 1.225            
-Crr = 0.015            
-g = 9.81               
-
-# Fatores Ambientais
-v_wind = 5.0          
-T_ambient = 30.0      
-
-# Limites do Trem de Força 
-Max_Traction_Force = 12000.0  
-Max_Regen_Force = -8000.0     
-Battery_Capacity = 4.0 * 3.6e6 
+from model import CarParams, DriverParams, simulate, synthetic_lap, resample_uniform
 
 
-# Definição da Pista
-dt = 0.01                     
-t = np.arange(0, 20, dt)       
-N = len(t)
-
-# Perfil da Pista 
-v_target = np.zeros(N)
-v_target[t < 7.0] = 85.0
-v_target[(t >= 7.0) & (t < 11.0)] = 22.0
-v_target[t >= 11.0] = 75.0
-
-
-# Motor de Simulação
-v_actual = np.zeros(N)     
-SoC = np.zeros(N)          
-SoC[0] = 100.0             
-T_inverter = np.zeros(N)   
-T_inverter[0] = T_ambient
-
-# Controlador PI 
-Kp_driver = 500.0
-Ki_driver = 10.0
-integral_error = 0.0
-
-for i in range(1, N):
-    error = v_target[i] - v_actual[i - 1]
-    integral_error += error * dt
-    
-    Force_demand = (Kp_driver * error) + (Ki_driver * integral_error)
-    
-    Force_motor = np.clip(Force_demand, Max_Regen_Force, Max_Traction_Force)
-    
-    #  Dinâmica Longitudinal 
-    F_aero = 0.5 * rho * CdA * ((v_actual[i - 1] + v_wind) ** 2)
-    F_roll = m * g * Crr
-    
-    F_net = Force_motor - F_aero - F_roll
-    acceleration = F_net / m
-    v_actual[i] = max(0.0, v_actual[i - 1] + acceleration * dt)
-    
-    P_mech = Force_motor * v_actual[i]
-    
-    if Force_motor > 0:
-        P_elec = P_mech / 0.95 
-    else:
-        P_elec = P_mech * 0.90  
-        
-    # Integração de consumo/recuperação no SoC da bateria
-    Energy_step = P_elec * dt
-    SoC[i] = SoC[i - 1] - (Energy_step / Battery_Capacity) * 100.0
-    
-    P_loss = abs(P_mech - P_elec)
-    dT = (P_loss * 0.002 - (T_inverter[i - 1] - T_ambient) * 0.05) * dt
-    T_inverter[i] = T_inverter[i - 1] + dT
+def load_lap(track):
+    if track is None:
+        return synthetic_lap(), "Synthetic lap"
+    import fastf1
+    os.makedirs("cache", exist_ok=True)
+    fastf1.Cache.enable_cache("cache")
+    s = fastf1.get_session(2023, track, "Q")
+    s.load(telemetry=True, weather=False, messages=False)
+    tel = s.laps.pick_fastest().get_telemetry()
+    t = tel["Time"].dt.total_seconds().to_numpy()
+    v = tel["Speed"].to_numpy() / 3.6
+    return resample_uniform(t, v), f"2023 {track} Q - fastest lap"
 
 
-# Geração de gráficos e exportação
-fig, axs = plt.subplots(3, 1, figsize=(12, 9), sharex=True)
+def main():
+    track = sys.argv[1] if len(sys.argv) > 1 else None
+    (t, v_tgt), name = load_lap(track)
+    car = CarParams()
 
-# Subplot 1: Rastreamento de Velocidade
-axs[0].plot(t, v_target * 3.6, 'k--', label='Target Speed (Track Profile)', linewidth=1.5)
-axs[0].plot(t, v_actual * 3.6, 'b-', label='Actual Speed (Simulated)', linewidth=2)
-axs[0].set_title('Vehicle Dynamics: Driver Model Longitudinal Speed Tracking')
-axs[0].set_ylabel('Speed [km/h]')
-axs[0].grid(True, linestyle=':')
-axs[0].legend(loc='lower right')
+    r = simulate(t, v_tgt, car, DriverParams())
+    r_naw = simulate(t, v_tgt, car, DriverParams(use_feedforward=False, anti_windup=False))
 
-# Subplot 2: SoC da Bateria e Regeneração
-axs[1].plot(t, SoC, 'g-', linewidth=2)
-axs[1].set_title('ERS State of Charge (SoC%) - Energy Recovery Dynamics')
-axs[1].set_ylabel('Battery SoC [%]')
-axs[1].grid(True, linestyle=':')
+    print(f"{name}: {t[-1]:.1f} s")
+    print(f"Speed tracking RMS error: FF+PI+AW = {r['rms_err_kmh']:.2f} km/h | "
+          f"PI only, no AW = {r_naw['rms_err_kmh']:.2f} km/h")
+    print(f"MGU-K deployed {r['E_deploy'][-1]/1e6:.2f} MJ, harvested {r['E_harvest'][-1]/1e6:.2f} MJ")
+    print(f"Peak inverter junction temperature: {r['T_j'].max():.1f} degC")
 
-# Subplot 3: Temperatura do Inversor
-axs[2].plot(t, T_inverter, 'r-', linewidth=2)
-axs[2].set_title(f'Powertrain Inverter Thermal Dynamics (Ambient: {T_ambient}°C | Headwind: {v_wind} m/s)')
-axs[2].set_ylabel('Inverter Temp [°C]')
-axs[2].set_xlabel('Time [s]')
-axs[2].grid(True, linestyle=':')
+    fig, ax = plt.subplots(4, 1, figsize=(12, 11), sharex=True)
+    ax[0].plot(t, v_tgt * 3.6, "k--", lw=1.2, label="Target (telemetry)")
+    ax[0].plot(t, r["v"] * 3.6, "b", lw=1.6, label=f"FF + PI + anti-windup (RMS {r['rms_err_kmh']:.1f} km/h)")
+    ax[0].plot(t, r_naw["v"] * 3.6, "r:", lw=1.4, label=f"PI only, no anti-windup (RMS {r_naw['rms_err_kmh']:.1f} km/h)")
+    ax[0].set_ylabel("Speed [km/h]"); ax[0].legend(loc="lower right"); ax[0].set_title(f"Speed tracking - {name}")
 
-plt.tight_layout()
+    ax[1].plot(t, r["P_ice"] / 1e3, color="gray", label="ICE")
+    ax[1].plot(t, r["P_k"] / 1e3, "g", label="MGU-K (+ deploy / - harvest)")
+    ax[1].plot(t, -r["P_brake_fric"] / 1e3, "r", alpha=0.6, label="Friction brakes")
+    ax[1].set_ylabel("Power [kW]"); ax[1].legend(loc="lower right"); ax[1].set_title("Power split and brake blending")
 
-current_dir = os.path.dirname(os.path.abspath(__file__))
-output_dir = os.path.join(current_dir, 'docs')
-os.makedirs(output_dir, exist_ok=True)
+    ax[2].plot(t, r["E_es"] / 1e6, "g", label="ES energy")
+    ax[2].plot(t, r["E_deploy"] / 1e6, "b--", label="Deployed this lap (limit 4 MJ)")
+    ax[2].plot(t, r["E_harvest"] / 1e6, "m--", label="Harvested this lap (limit 2 MJ)")
+    ax[2].set_ylabel("Energy [MJ]"); ax[2].legend(loc="upper right"); ax[2].set_title("Energy Store")
 
-output_path = os.path.join(output_dir, 'vehicle_dynamics_ers_plot.png')
-plt.savefig(output_path, dpi=300)
-plt.show()
+    ax[3].plot(t, r["T_j"], "r", label="Junction (estimate)")
+    ax[3].plot(t, r["T_case"], "orange", label="Case")
+    ax[3].axhline(car.T_j_max, color="r", ls=":", label=f"T_j max {car.T_j_max:.0f} degC")
+    ax[3].set_ylabel("Temperature [degC]"); ax[3].set_xlabel("Time [s]")
+    ax[3].legend(loc="lower right"); ax[3].set_title("MGU-K inverter thermal model (2 nodes)")
+    for a in ax: a.grid(True, ls=":")
+    plt.tight_layout()
 
-print(f"Simulação concluída com sucesso!")
-print(f"Arquivo gerado em: {output_path}")
+    os.makedirs("docs", exist_ok=True)
+    out = os.path.join("docs", "lap_simulation.png")
+    plt.savefig(out, dpi=200)
+    print(f"Figure saved to {out}")
+    if "--show" in sys.argv:
+        plt.show()
+
+
+if __name__ == "__main__":
+    main()

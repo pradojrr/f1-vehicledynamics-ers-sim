@@ -1,97 +1,142 @@
-import streamlit as st
-import numpy as np
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
-import fastf1
 import os
+import numpy as np
+import streamlit as st
+import plotly.graph_objects as go
+from model import CarParams, DriverParams, simulate, synthetic_lap, resample_uniform
 
-st.set_page_config(page_title="F1 Live Telemetry & ERS", layout="wide")
-st.title("F1 Real Telemetry & ERS Thermal Dashboard")
-st.markdown("Integrates official FIA timing data to validate thermal and longitudinal dynamic models.")
+st.set_page_config(page_title="F1 Lap Energy & Thermal Model", layout="wide")
 
-os.makedirs("cache", exist_ok=True)
-
-@st.cache_data(show_spinner=True)
-def get_real_telemetry(track_name):
-    fastf1.Cache.enable_cache('cache')
-    session = fastf1.get_session(2023, track_name, 'Q')
-    session.load(telemetry=True, weather=False, messages=False)
-    
-    fastest_lap = session.laps.pick_fastest()
-    tel = fastest_lap.get_telemetry()
-    
-    t_array = tel['Time'].dt.total_seconds().to_numpy()
-    v_array = tel['Speed'].to_numpy() / 3.6
-    return t_array, v_array
+C_TGT, C_SIM, C_REF = "#9aa0a6", "#4c9be8", "#e8834c"      # target, simulated, comparison
+C_ICE, C_K, C_BRK = "#9aa0a6", "#3ccf7a", "#e8544c"
+TRACKS = ["Synthetic lap (offline)", "Monza", "Silverstone", "Spa-Francorchamps",
+          "Suzuka", "São Paulo", "Monaco"]
 
 
-st.sidebar.header("FIA Data Selection")
-track = st.sidebar.selectbox(
-    "Select Official Circuit (2023 Quali)", 
-    ["Interlagos", "Monza", "Monaco", "Silverstone", "Suzuka", "Spa"]
-)
+@st.cache_data(show_spinner="Loading lap...")
+def get_lap(track):
+    if track == TRACKS[0]:
+        return synthetic_lap()
+    import fastf1
+    os.makedirs("cache", exist_ok=True)
+    fastf1.Cache.enable_cache("cache")
+    s = fastf1.get_session(2023, track, "Q")
+    s.load(telemetry=True, weather=False, messages=False)
+    tel = s.laps.pick_fastest().get_telemetry()
+    t = tel["Time"].dt.total_seconds().to_numpy()
+    v = tel["Speed"].to_numpy() / 3.6
+    return resample_uniform(t, v)      # irregular ~4 Hz samples -> uniform 100 Hz grid
 
-st.sidebar.header("Car Setup & Environment")
-CdA = st.sidebar.slider("Aero Drag (CdA) [m²]", 1.0, 2.5, 1.5, step=0.1)
-v_wind = st.sidebar.slider("Headwind [m/s]", -10.0, 20.0, 5.0, step=1.0)
-T_ambient = st.sidebar.slider("Track/Ambient Temp [°C]", 15.0, 60.0, 30.0, step=1.0)
 
-st.sidebar.header("Powertrain Limits")
-Max_Traction = st.sidebar.number_input("Max Traction Force [N]", value=12000)
-Max_Regen = st.sidebar.number_input("Max Regen Braking [N]", value=-8000)
-Cooling_Efficiency = st.sidebar.slider("Cooling Loop Efficiency", 0.01, 0.15, 0.08, step=0.01)
+def base_fig(title, ytitle, height=380):
+    f = go.Figure()
+    f.update_layout(title=title, height=height, hovermode="x unified",
+                    margin=dict(l=10, r=10, t=50, b=10),
+                    legend=dict(orientation="h", y=1.02, x=1, xanchor="right", yanchor="bottom"),
+                    xaxis_title="Time [s]", yaxis_title=ytitle)
+    return f
 
-t, v_target = get_real_telemetry(track)
-N = len(t)
 
-m, rho, Crr, g = 798.0, 1.225, 0.015, 9.81
-Battery_Capacity = 4.0 * 3.6e6
+# ------------------------------------------------------------------ sidebar
+with st.sidebar:
+    st.header("Lap")
+    track = st.selectbox("2023 qualifying, fastest lap", TRACKS, index=0,
+                         help="Real laps need a free formula1.com account (FastF1 login).")
+    with st.expander("Car & environment", expanded=True):
+        CdA = st.slider("Drag area CdA [m²]", 0.8, 1.8, 1.2, 0.05)
+        ClA = st.slider("Downforce area ClA [m²]", 2.0, 6.0, 4.0, 0.1)
+        mu = st.slider("Tyre friction coefficient", 1.2, 2.0, 1.6, 0.05)
+        v_wind = st.slider("Headwind [m/s]", -10.0, 15.0, 0.0, 1.0)
+    with st.expander("Power unit"):
+        P_ice = st.slider("ICE power [kW]", 450, 650, 560, 10) * 1e3
+        E_start = st.slider("ES energy at lap start [MJ]", 0.0, 4.0, 4.0, 0.1) * 1e6
+    with st.expander("Inverter thermal"):
+        T_cool = st.slider("Coolant temperature [°C]", 40.0, 90.0, 60.0, 1.0)
+        R_ca = st.slider("Case-to-coolant resistance [K/W]", 0.005, 0.030, 0.010, 0.001, format="%.3f")
+    with st.expander("Driver controller", expanded=True):
+        use_ff = st.checkbox("Acceleration feedforward", True)
+        use_aw = st.checkbox("Anti-windup (clamping)", True)
+        compare = st.checkbox("Overlay plain PI without anti-windup", True)
 
-v_actual, SoC, T_inverter = np.zeros(N), np.zeros(N), np.zeros(N)
-SoC[0], T_inverter[0] = 100.0, T_ambient
+# ------------------------------------------------------------------ simulation
+t, v_tgt = get_lap(track)
+car = CarParams(CdA=CdA, ClA=ClA, mu=mu, v_wind=v_wind, P_ice=P_ice,
+                E_es_start=E_start, T_cool=T_cool, R_ca=R_ca)
+r = simulate(t, v_tgt, car, DriverParams(use_feedforward=use_ff, anti_windup=use_aw))
+r0 = simulate(t, v_tgt, car, DriverParams(use_feedforward=False, anti_windup=False)) if compare else None
 
-Kp_driver, Ki_driver, integral_error = 500.0, 10.0, 0.0
+# ------------------------------------------------------------------ header + KPIs
+st.title("F1 Lap Energy & Thermal Model")
+st.caption("Point-mass lap model · feedforward + PI driver · grip/power-limited traction · "
+           "MGU-K / friction brake blending (2023 ERS rules) · two-node inverter thermal model. "
+           "Parameters are study assumptions, not team data.")
 
-for i in range(1, N):
-    dt = t[i] - t[i - 1]
-    if dt <= 0: dt = 0.001 
-    
-    error = v_target[i] - v_actual[i - 1]
-    integral_error += error * dt
-    Force_motor = np.clip((Kp_driver * error) + (Ki_driver * integral_error), Max_Regen, Max_Traction)
-    
-    F_aero = 0.5 * rho * CdA * ((v_actual[i - 1] + v_wind) ** 2)
-    acceleration = (Force_motor - F_aero - (m * g * Crr)) / m
-    v_actual[i] = max(0.0, v_actual[i - 1] + acceleration * dt)
-    
-    P_mech = Force_motor * v_actual[i]
-    P_elec = P_mech / 0.95 if Force_motor > 0 else P_mech * 0.90
-    SoC[i] = SoC[i - 1] - ((P_elec * dt) / Battery_Capacity) * 100.0
-    
-    P_loss = abs(P_mech - P_elec)
-    T_inverter[i] = T_inverter[i - 1] + (((P_loss * 0.05) - (T_inverter[i - 1] - T_ambient) / Cooling_Efficiency) / 450.0) * dt
+k1, k2, k3, k4 = st.columns(4)
+k1.metric("Speed tracking RMS error", f"{r['rms_err_kmh']:.1f} km/h",
+          delta=f"{r['rms_err_kmh'] - r0['rms_err_kmh']:+.1f} vs plain PI" if compare else None,
+          delta_color="inverse")
+k2.metric("MGU-K deployed", f"{r['E_deploy'][-1]/1e6:.2f} / 4.00 MJ")
+k3.metric("MGU-K harvested", f"{r['E_harvest'][-1]/1e6:.2f} / 2.00 MJ")
+margin = car.T_j_max - r["T_j"].max()
+k4.metric("Peak junction temperature", f"{r['T_j'].max():.1f} °C",
+          delta=f"{margin:.1f} °C margin", delta_color="normal" if margin > 15 else "inverse")
 
-# Dashboard de kpis e pilotagem
-col1, col2, col3 = st.columns(3)
-col1.metric("Top Speed (km/h)", f"{max(v_actual)*3.6:.1f}")
-col2.metric("Minimum SoC (%)", f"{min(SoC):.1f}%")
-col3.metric("Peak Inverter Temp", f"{max(T_inverter):.1f} °C")
+if margin <= 0:
+    st.error(f"Junction temperature limit ({car.T_j_max:.0f} °C) exceeded.")
+elif margin < 15:
+    st.warning(f"Junction temperature within {margin:.0f} °C of the {car.T_j_max:.0f} °C limit.")
 
-if max(T_inverter) >= 150.0:
-    st.error("CRITICAL: Inverter Safe Operating Area (150°C) exceeded!")
-elif max(T_inverter) >= 135.0:
-    st.warning("WARNING: Powertrain temperatures are marginal.")
-else:
-    st.success("System operating within stable thermal boundaries.")
+# ------------------------------------------------------------------ plots
+tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    ["Speed tracking", "Power & braking", "Energy Store", "Inverter thermal", "Model"])
 
-fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.08,
-                    subplot_titles=(f"Speed Tracking: Pole Position Lap - {track}", "Energy Recovery System", "Thermal Dynamics"))
+with tab1:
+    f = base_fig("Target vs simulated speed", "Speed [km/h]", 420)
+    f.add_scatter(x=t, y=v_tgt*3.6, name="Target", line=dict(color=C_TGT, dash="dash"))
+    if compare:
+        f.add_scatter(x=t, y=r0["v"]*3.6, name="Plain PI, no anti-windup", line=dict(color=C_REF, dash="dot"))
+    f.add_scatter(x=t, y=r["v"]*3.6, name="Simulated", line=dict(color=C_SIM, width=2.5))
+    st.plotly_chart(f, use_container_width=True)
+    g = base_fig("Tracking error", "Error [km/h]", 260)
+    if compare:
+        g.add_scatter(x=t, y=(r0["v"]-v_tgt)*3.6, name="Plain PI", line=dict(color=C_REF))
+    g.add_scatter(x=t, y=(r["v"]-v_tgt)*3.6, name="Simulated", line=dict(color=C_SIM))
+    st.plotly_chart(g, use_container_width=True)
 
-fig.add_trace(go.Scatter(x=t, y=v_target*3.6, name="Real FIA Telemetry", line=dict(color='black', dash='dash')), row=1, col=1)
-fig.add_trace(go.Scatter(x=t, y=v_actual*3.6, name="Simulated MBD", line=dict(color='blue', width=2)), row=1, col=1)
-fig.add_trace(go.Scatter(x=t, y=SoC, name="SoC %", line=dict(color='green', width=2)), row=2, col=1)
-fig.add_trace(go.Scatter(x=t, y=T_inverter, name="Temp", line=dict(color='red', width=2)), row=3, col=1)
-fig.add_hline(y=150, line_dash="dot", annotation_text="Limit (150°C)", annotation_position="top right", line_color="red", row=3, col=1)
+with tab2:
+    f = base_fig("Power split and brake blending", "Power [kW]", 480)
+    f.add_scatter(x=t, y=r["P_ice"]/1e3, name="ICE", line=dict(color=C_ICE))
+    f.add_scatter(x=t, y=r["P_k"]/1e3, name="MGU-K (+deploy / −harvest)", line=dict(color=C_K, width=2.5))
+    f.add_scatter(x=t, y=-r["P_brake_fric"]/1e3, name="Friction brakes", line=dict(color=C_BRK),
+                  fill="tozeroy", fillcolor="rgba(232,84,76,0.15)")
+    st.plotly_chart(f, use_container_width=True)
+    st.caption("Braking power goes to MGU-K regeneration first (up to 120 kW, while the 2 MJ harvest "
+               "allowance lasts); friction brakes cover the rest — the brake-by-wire blending principle.")
 
-fig.update_layout(height=800, hovermode="x unified", template="plotly_white")
-st.plotly_chart(fig, use_container_width=True)
+with tab3:
+    f = base_fig("Energy Store usage over the lap", "Energy [MJ]", 480)
+    f.add_scatter(x=t, y=r["E_es"]/1e6, name="ES energy", line=dict(color=C_K, width=2.5))
+    f.add_scatter(x=t, y=r["E_deploy"]/1e6, name="Deployed", line=dict(color=C_SIM, dash="dot"))
+    f.add_scatter(x=t, y=r["E_harvest"]/1e6, name="Harvested", line=dict(color="#b07be8", dash="dot"))
+    f.add_hline(y=4, line_dash="dash", line_color=C_SIM, annotation_text="Deploy limit 4 MJ")
+    f.add_hline(y=2, line_dash="dash", line_color="#b07be8", annotation_text="Harvest limit 2 MJ")
+    st.plotly_chart(f, use_container_width=True)
+
+with tab4:
+    f = base_fig("MGU-K inverter temperatures", "Temperature [°C]", 480)
+    f.add_scatter(x=t, y=r["T_j"], name="Junction (estimate)", line=dict(color=C_BRK, width=2.5))
+    f.add_scatter(x=t, y=r["T_case"], name="Case", line=dict(color="#e8b04c"))
+    f.add_hline(y=car.T_j_max, line_dash="dot", line_color=C_BRK, annotation_text=f"T_j max {car.T_j_max:.0f} °C")
+    st.plotly_chart(f, use_container_width=True)
+
+with tab5:
+    st.markdown("**Longitudinal dynamics**")
+    st.latex(r"m\dot v = F - \tfrac12\rho C_dA\,(v+v_w)^2 - C_{rr}\,(mg + \tfrac12\rho C_lA\,v^2)")
+    st.markdown("**Driver (speed controller)** — feedforward + PI, clamped integrator")
+    st.latex(r"F_{req} = m\dot v_{ref} + F_{drag} + F_{roll} + K_p e + K_i\!\int e\,dt")
+    st.markdown("**Actuator limits**")
+    st.latex(r"-\mu(mg+F_{down}) \le F \le \min\!\left(\mu(mg+F_{down}),\ \frac{P_{ICE}+P_K}{v}\right)")
+    st.markdown("**Inverter thermal (two nodes)**")
+    st.latex(r"C_{th}\dot T_c = P_{loss} - \frac{T_c-T_{cool}}{R_{ca}},\qquad T_j = T_c + P_{loss}R_{jc}")
+    st.markdown("**Limitations:** point mass; no elevation, gear shifts, tyre thermal model, MGU-H "
+                "or fuel-flow limit. FastF1 data is ~4 Hz, interpolated to 100 Hz — a drive cycle, "
+                "not high-resolution telemetry.")
